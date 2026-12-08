@@ -1,0 +1,42 @@
+// 领域事件类型 — 对应 IMPLEMENTATION-PLAN.md 第 6 节 / 规划第 8 节。
+// 事件由 Application Layer 在写入事务内落 outbox，relay 投递给 Learning / Evolution Engine。
+import type { AssetType, WriteOperation } from "./contracts.js";
+
+export const EVENT_TYPES = [
+  "MemoryCreated",
+  "MemoryUpdated",
+  "KnowledgeCreated",
+  "KnowledgeUpdated",
+  "ExperienceCreated",
+  "ExperienceUpdated",
+  "SkillProposed",
+  "SkillVersionCreated",
+  "SkillPublished",
+  "AssetConflictDetected",
+] as const;
+
+export type EventType = (typeof EVENT_TYPES)[number];
+
+// 由 (asset_type, operation, 是否发布) 推导出领域事件名
+export function eventTypeFor(
+  assetType: AssetType,
+  operation: WriteOperation,
+  opts: { skillPublished?: boolean } = {},
+): EventType | null {
+  if (assetType === "skill") {
+    if (opts.skillPublished) return "SkillPublished";
+    if (operation === "propose") return "SkillProposed";
+    return "SkillVersionCreated";
+  }
+  const created = operation === "create" || operation === "upsert";
+  switch (assetType) {
+    case "memory":
+      return created ? "MemoryCreated" : "MemoryUpdated";
+    case "knowledge":
+      return created ? "KnowledgeCreated" : "KnowledgeUpdated";
+    case "experience":
+      return created ? "ExperienceCreated" : "ExperienceUpdated";
+    default:
+      return null;
+  }
+}
