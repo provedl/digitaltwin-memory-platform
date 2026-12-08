@@ -10,18 +10,18 @@
 
 ## 实现状态（截至本轮）
 
-本文档既是设计蓝图，也记录已落地实现。规划 10 节的**内部逻辑已全部实现并有集成测试覆盖**（40 个测试，真实 Postgres + Qdrant 容器下全绿）。
+本文档既是设计蓝图，也记录已落地实现。规划 10 节的**内部逻辑已全部实现并有集成测试覆盖**（47 个测试，真实 Postgres + Qdrant 容器下全绿）。
 
 | 能力 | 状态 | 位置 |
 |---|---|---|
-| 统一写入（幂等/乐观锁/状态机/事件） | ✅ 已实现 | [writeService.ts](src/app/writeService.ts) |
-| 17 个写 Tool | ✅ | [writeTools.ts](src/mcp/writeTools.ts) |
-| 7 个读 Tool | ✅ | [server.ts](src/mcp/server.ts) |
-| L1/L2/L3 权限判级 | ✅ | [authorization.ts](src/domain/authorization.ts) |
-| 版本历史 / diff / 回滚 | ✅ | [historyService.ts](src/app/historyService.ts) |
-| 审批闭环（approve/reject/查询） | ✅ | [reviewService.ts](src/app/reviewService.ts) |
+| 统一写入（鉴权前置/幂等/乐观锁/状态机/局部合并/事件） | ✅ 已实现 | [writeService.ts](src/app/writeService.ts) |
+| 17 个写 Tool（分领域严格 Schema + upsert/propose 模式） | ✅ | [writeTools.ts](src/mcp/writeTools.ts) |
+| 8 个读与历史 Tool（含 `asset_rollback`） | ✅ | [server.ts](src/mcp/server.ts) |
+| L1/L2/L3 权限判级与敏感级防越权 | ✅ | [authorization.ts](src/domain/authorization.ts) |
+| 版本历史 / diff / 带 Token 回滚 | ✅ | [historyService.ts](src/app/historyService.ts) |
+| 审批闭环（approve/reject/幂等回填/权限隔离查询） | ✅ | [reviewService.ts](src/app/reviewService.ts) |
 | Client 管理（注册/token/轮换/撤销/限流） | ✅ | [clientAuth.ts](src/app/clientAuth.ts) · [clientService.ts](src/app/clientService.ts) |
-| Outbox relay + Qdrant 投影 | ✅ 逻辑完整 | [outboxRelay.ts](src/app/outboxRelay.ts) · [qdrantProjection.ts](src/app/qdrantProjection.ts) |
+| Outbox relay + Qdrant 投影与整库重建 | ✅ 逻辑完整 | [outboxRelay.ts](src/app/outboxRelay.ts) · [qdrantProjection.ts](src/app/qdrantProjection.ts) · [reindex.ts](scripts/reindex.ts) |
 | 真实 embedding 模型 | ⏳ 占位 | `embed()` 为确定性占位，待接模型 |
 | 真实 Event Bus | ⏳ 占位 | `publishToBus()` 为日志占位，待接消息总线 |
 
@@ -187,17 +187,18 @@ const Provenance = z.object({
 - **`knowledge_link`**：payload 带 `link{to_asset, relation}`，落库时校验目标存在且同 twin（否则 `rejected`，不是外键异常），写入 `knowledge_edges` 图表。
 - **`skill_test_submit`** 置 `lifecycle='tested'`，**`skill_publish`** 置 `lifecycle='published'`；发布只认 `test_passed===true`，`lifecycle='tested'` 不能冒充通过（防绕过）。
 
-### 3.2 读 Tools（7 个）
+### 3.2 读与历史 Tools（8 个）
 
 | Tool | 作用 | 约束 |
 |---|---|---|
 | `asset_read` | 读单条资产 | 身份闸门 + 该类型 `can_read` |
-| `asset_list` | 按 twin 列资产（默认 active） | 未指定类型时只返回有读权限的类型 |
-| `asset_search` | 语义检索 | Qdrant 出 id → **回主库读内容**（单一 SoT），核对 active |
+| `asset_list` | 按 twin 列资产（默认 active） | 可读类型列表下推 SQL，保障分页准确 |
+| `asset_search` | 语义检索 | 可读类型下推 Qdrant → **回主库读内容**（单一 SoT），核对 active |
 | `asset_history` | 版本历史（规划第 6 节） | 身份闸门 + 资产类型 `can_read` |
 | `asset_diff` | 版本差异（规划第 6 节） | 同上 |
-| `review_list` | 待审队列 | 身份闸门（跨类型，不挂资产读权限） |
-| `review_detail` | 待审详情（含请求快照） | 同上 |
+| `asset_rollback` | 回滚到指定历史版本（规划第 6 节） | 身份闸门 + 走 `writeService` 正式升版写入 |
+| `review_list` | 待审队列 | 身份闸门 + 按调用方 `can_read` 过滤可读资产类型 |
+| `review_detail` | 待审详情（含请求快照） | 身份闸门 + 该资产类型 `can_read` |
 
 读写共用统一身份闸门 `authenticateClient`（撤销 + token + 限流），保证安全边界对等。
 
@@ -315,13 +316,14 @@ Evolution Engine 可据回写经验发现技能缺口、生成 Skill 候选（= 
 | 11 | 写成功后其他 client 检索到新资产 | 关系库即刻可查；向量库在 reindex 后可语义查 |
 | 12 | 撤销 client 后继续写 | `rejected`（Token 失效） |
 
-规划 12 条全部落为用例并通过。实际测试集已扩展到 **40 个**（4 个测试文件），额外覆盖：supersede 建新资产与 business_key 不冲突、状态守卫、skill 发布防绕过、knowledge_link 归属校验、审批 approve/reject/幂等/审批期冲突/队列查询、版本历史/diff/回滚、读路径 token 对等、token 轮换、限流超额。
+规划 12 条全部落为用例并通过。实际测试集已扩展到 **47 个**（6 个测试文件），额外覆盖：supersede 建新资产与 business_key 不冲突、upsert 在归档/替代后的恢复、状态守卫、敏感级防越权与防静默降级、skill 发布防绕过与局部更新继承、knowledge_link 归属校验与局部更新、审批 approve/reject/幂等/审批期冲突/原幂等记录回填/队列权限隔离、版本历史/diff/带 Token 回滚、读路径分页权限下推、token 轮换、限流防幂等键污染。
 
 - [test/acceptance.test.ts](test/acceptance.test.ts) — 规划 12 场景 + 写入边界（20）
 - [test/review.test.ts](test/review.test.ts) — 审批闭环与查询（5）
 - [test/history.test.ts](test/history.test.ts) — 历史/diff/回滚（6）
 - [test/read.test.ts](test/read.test.ts) — 读权限与语义检索（4）
 - [test/clientauth.test.ts](test/clientauth.test.ts) — token/轮换/撤销/限流/读路径对等（5）
+- [test/review_fixes.test.ts](test/review_fixes.test.ts) — Code Review 10 项修复专项回归（7）
 
 ---
 

@@ -1,7 +1,7 @@
 // 审批闭环 — P1。pending_review 入队后的放行/拒绝执行。
 // approve：取出原始请求快照，以 reviewApproved 旁路执行真正的写入（走同一套乐观锁/状态机/事件）。
 // reject：标记关闭，不落库。
-// 两者都在单事务内完成，并把原挂起操作推进到最终状态。
+// 两者都在单事务内完成，并把原挂起操作推进到最终状态（含回填 asset_id 与 result_revision）。
 import { withTransaction, pool } from "../db/pool.js";
 import * as repo from "../db/repository.js";
 import {
@@ -28,8 +28,8 @@ export interface ReviewAccessDenied {
   reason: string;
 }
 
-// 审批查询的身份闸门：撤销 + token + 限流（不挂资产读权限，审批人跨类型看队列）。
-// caller 省略（内部可信调用）时跳过校验。
+// 审批查询的身份闸门：撤销 + token + 限流。
+// caller 省略（内部管理台可信调用）时跳过校验；MCP client 调用时还按其 can_read 过滤资产类型，防越权读取敏感待审内容。
 async function reviewGate(
   c: Parameters<typeof repo.listPendingReviews>[0],
   caller?: { clientId: string; auth?: { token?: string | undefined } },
@@ -49,6 +49,16 @@ export async function listReviews(
   try {
     const d = await reviewGate(c, caller);
     if (d) return d;
+    if (caller) {
+      const readable = await repo.getReadableAssetTypes(c, caller.clientId);
+      if (filter.asset_type) {
+        if (!readable.includes(filter.asset_type)) {
+          return { denied: true as const, reason: `no read permission for ${filter.asset_type}` };
+        }
+        return await repo.listPendingReviews(c, filter);
+      }
+      return await repo.listPendingReviews(c, { ...filter, asset_types: readable });
+    }
     return await repo.listPendingReviews(c, filter);
   } finally {
     c.release();
@@ -64,7 +74,15 @@ export async function getReview(
   try {
     const d = await reviewGate(c, caller);
     if (d) return d;
-    return await repo.getPendingReviewDetail(c, operationId);
+    const detail = await repo.getPendingReviewDetail(c, operationId);
+    if (!detail) return null;
+    if (caller) {
+      const policy = await repo.getPolicy(c, caller.clientId, detail.asset_type);
+      if (policy?.can_read !== true) {
+        return { denied: true as const, reason: `no read permission for ${detail.asset_type}` };
+      }
+    }
+    return detail;
   } finally {
     c.release();
   }
@@ -96,11 +114,16 @@ export async function approve(operationId: string, reviewer: string): Promise<Re
 
     const result = await runWriteInTx(tx, execReq, { reviewApproved: true, trustedInternal: true });
 
-    // 标记审批已决，并把原挂起操作推进到执行结果的终态
+    // 标记审批已决，并把原挂起操作推进到执行结果的终态（同步回填产生的 asset_id 与 revision）
     await repo.resolveReview(tx, operationId, "approved");
     await repo.updateOperationStatus(
-      tx, operationId, result.status,
-      `approved by ${reviewer}: ${result.message}`, result.next_action,
+      tx,
+      operationId,
+      result.status,
+      `approved by ${reviewer}: ${result.message}`,
+      result.next_action,
+      result.asset_id,
+      result.revision,
     );
     await repo.writeAudit(tx, {
       operation_id: operationId,
@@ -136,8 +159,11 @@ export async function reject(operationId: string, reviewer: string, note = ""): 
 
     await repo.resolveReview(tx, operationId, "rejected");
     await repo.updateOperationStatus(
-      tx, operationId, "rejected",
-      `rejected by ${reviewer}${note ? ": " + note : ""}`, null,
+      tx,
+      operationId,
+      "rejected",
+      `rejected by ${reviewer}${note ? ": " + note : ""}`,
+      null,
     );
     await repo.writeAudit(tx, {
       operation_id: operationId,

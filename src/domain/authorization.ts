@@ -34,6 +34,11 @@ const SENS_RANK: Record<Sensitivity, number> = {
   sensitive: 2,
 };
 
+// 取两个敏感级中的较高者（用于修改已有资产时防止通过传低 sensitivity 越权绕过 L3）
+export function maxSensitivity(a: Sensitivity, b: Sensitivity): Sensitivity {
+  return SENS_RANK[a] >= SENS_RANK[b] ? a : b;
+}
+
 export interface AuthInput {
   operation: WriteOperation;
   assetType: AssetType;

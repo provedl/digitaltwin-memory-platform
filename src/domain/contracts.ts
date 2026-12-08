@@ -26,6 +26,9 @@ export const WriteStatus = z.enum([
 ]);
 export type WriteStatus = z.infer<typeof WriteStatus>;
 
+export const AssetStatus = z.enum(["active", "archived", "superseded"]);
+export type AssetStatus = z.infer<typeof AssetStatus>;
+
 export const Sensitivity = z.enum(["normal", "core", "sensitive"]);
 export type Sensitivity = z.infer<typeof Sensitivity>;
 
@@ -73,6 +76,9 @@ export const ExperiencePayload = z.object({
   detail: z.string().default(""),
   // 经验是否已被用户实际执行验证；ai_proposed 默认 false
   verified: z.boolean().default(false),
+  // experience_reflect / experience_feedback 扩展字段
+  reflection: z.string().optional(),
+  feedback: z.string().optional(),
 });
 
 export const SkillPayload = z.object({
@@ -80,6 +86,9 @@ export const SkillPayload = z.object({
   spec: z.string().min(1),
   lifecycle: z.enum(["draft", "tested", "published"]).default("draft"),
   test_passed: z.boolean().default(false),
+  // skill_test_submit / skill_feedback 扩展字段
+  test_report: z.string().optional(),
+  feedback: z.string().optional(),
 });
 
 export const PayloadByType: Record<AssetType, z.ZodTypeAny> = {
@@ -103,7 +112,8 @@ export const WriteRequest = z.object({
   requested_at: z.string().datetime(),
   // upsert 需要业务唯一键；其余可选
   business_key: z.string().min(1).nullable().default(null),
-  sensitivity: Sensitivity.default("normal"),
+  // 未显式传入时：新建默认 normal，更新默认沿用已有资产 sensitivity（避免静默降级）
+  sensitivity: Sensitivity.optional(),
 });
 export type WriteRequest = z.infer<typeof WriteRequest>;
 

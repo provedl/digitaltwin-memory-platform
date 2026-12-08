@@ -1,21 +1,27 @@
 // Application Layer — 统一写入服务（第 0/2/5/6 节的核心）。
-// 一次写入 = 一个 DB 事务：幂等检查 → 权限判级 → 乐观锁/冲突 → 落库 → 操作记录 → 事件。
+// 一次写入 = 一个 DB 事务：身份与限流闸门 → 幂等检查 → 权限判级 → 乐观锁/冲突 → 落库 → 操作记录 → 事件。
 // MCP 层只调用 handleWrite，绝不碰 SQL。
+import type { z } from "zod";
 import { withTransaction } from "../db/pool.js";
 import type { Tx } from "../db/pool.js";
 import * as repo from "../db/repository.js";
 import {
+  PayloadByType,
   WriteRequest,
-  WriteResult,
   parsePayload,
+  type Sensitivity,
   type WriteResult as TWriteResult,
 } from "../domain/contracts.js";
-import { authorize } from "../domain/authorization.js";
+import { authorize, maxSensitivity } from "../domain/authorization.js";
 import { eventTypeFor } from "../domain/events.js";
 import { authenticateClient } from "./clientAuth.js";
 
 export interface AuthContext {
   token?: string | undefined; // client 的明文 Token，供 Application 层按 token_hash 校验
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 export async function handleWrite(raw: unknown, auth: AuthContext = {}): Promise<TWriteResult> {
@@ -26,23 +32,58 @@ export async function handleWrite(raw: unknown, auth: AuthContext = {}): Promise
   }
   const req = parsed.data;
 
-  // payload 按 asset_type 二次校验
-  let payload: unknown;
+  // 防身份伪造：provenance.client_id 必须与请求方 client_id 一致
+  if (req.provenance.client_id !== req.client_id) {
+    return reject(null, "provenance.client_id must match client_id");
+  }
+
+  if (!isPlainObject(req.payload)) {
+    return reject(null, "payload invalid: expected JSON object");
+  }
+
+  // 操作前置约束
+  if (req.operation === "create" && req.asset_id !== null) {
+    return reject(null, "create requires asset_id=null");
+  }
+  if (req.operation === "upsert" && !req.business_key) {
+    return reject(null, "upsert requires business_key");
+  }
+  if (
+    req.operation === "update" ||
+    req.operation === "supersede" ||
+    req.operation === "archive"
+  ) {
+    if (req.asset_id === null) return reject(null, `${req.operation} requires asset_id`);
+    if (req.expected_revision === null) {
+      return reject(null, `${req.operation} requires expected_revision`);
+    }
+  }
+  if (req.operation === "propose" && req.asset_id !== null && req.expected_revision === null) {
+    return reject(null, "propose on existing asset requires expected_revision");
+  }
+
+  // payload 预校验：
+  //  - create / supersede / 新建 propose：必须完整满足领域 schema
+  //  - update / 已有资产 propose：允许局部字段更新（事务内与旧 payload 合并后再做完整校验）
+  //  - archive：不改 payload，允许空对象 {}
+  //  - upsert：若未命中已有资产需完整 schema，命中则合并，先做 partial 校验拦截字段类型错误
   try {
-    payload = parsePayload(req.asset_type, req.payload);
+    if (
+      req.operation === "create" ||
+      req.operation === "supersede" ||
+      (req.operation === "propose" && req.asset_id === null)
+    ) {
+      parsePayload(req.asset_type, req.payload);
+    } else if (req.operation !== "archive") {
+      const schema = PayloadByType[req.asset_type] as z.AnyZodObject;
+      schema.partial().parse(req.payload);
+    }
   } catch (e) {
     return reject(null, "payload invalid: " + (e as Error).message);
   }
 
-  // create/upsert 之外必须带 expected_revision 和 asset_id
-  if (req.operation !== "create" && req.operation !== "upsert" && req.operation !== "propose") {
-    if (req.asset_id === null) return reject(null, `${req.operation} requires asset_id`);
-    if (req.expected_revision === null)
-      return reject(null, `${req.operation} requires expected_revision`);
-  }
-
   try {
-    return await withTransaction((tx) => runInTx(tx, req, payload, { auth }));
+    return await withTransaction((tx) => runInTx(tx, req, { auth }));
   } catch (e) {
     return fail(null, (e as Error).message);
   }
@@ -51,7 +92,7 @@ export async function handleWrite(raw: unknown, auth: AuthContext = {}): Promise
 export interface RunOpts {
   // 审批通过后的执行：已人工放行，跳过 requiresReview 入队，直接落库。
   reviewApproved?: boolean;
-  // 原始请求的身份凭证（token），用于第 3 段校验。
+  // 原始请求的身份凭证（token），用于身份闸门校验。
   auth?: AuthContext;
   // 内部可信执行（如 approve）：跳过 token/限流校验，身份已在入口处验过。
   trustedInternal?: boolean;
@@ -63,17 +104,57 @@ export async function runWriteInTx(
   req: WriteRequest,
   opts: RunOpts,
 ): Promise<TWriteResult> {
-  const payload = parsePayload(req.asset_type, req.payload);
-  return runInTx(tx, req, payload, opts);
+  return runInTx(tx, req, opts);
 }
 
 async function runInTx(
   tx: Tx,
   req: WriteRequest,
-  payload: unknown,
   opts: RunOpts = {},
 ): Promise<TWriteResult> {
-  // 2) 幂等：命中直接返回原结果（规划第 125/196 行）
+  // 2) 统一身份闸门（先于幂等查询）：撤销 + Token + 限流（规划第 9/199 节）。
+  //    鉴权/限流拒绝只写 audit_log，绝不占用 write_operations 幂等键：
+  //      · 防止撤销/无 token 请求通过重放 idempotency_key 探知原结果或抢注污染合法键；
+  //      · 防止限流拒绝后客户端按 next_action 重试同一 idempotency_key 被永久锁死为 rejected。
+  const client = await repo.getClient(tx, req.client_id);
+  if (!opts.trustedInternal) {
+    const idGate = authenticateClient(client, req.client_id, opts.auth?.token, {
+      countRateLimit: false,
+    });
+    if (!idGate.ok) {
+      const opId = crypto.randomUUID();
+      await repo.writeAudit(tx, auditOf(opId, req, null, "rejected", idGate.reason));
+      return {
+        status: "rejected",
+        asset_id: null,
+        revision: null,
+        operation_id: opId,
+        message: idGate.reason,
+        next_action: null,
+      };
+    }
+    const rlGate = authenticateClient(client, req.client_id, opts.auth?.token, {
+      countRateLimit: true,
+    });
+    if (!rlGate.ok) {
+      const opId = crypto.randomUUID();
+      const next = rlGate.reason === "rate limit exceeded" ? "retry after rate window" : null;
+      await repo.writeAudit(tx, auditOf(opId, req, null, "rejected", rlGate.reason));
+      return {
+        status: "rejected",
+        asset_id: null,
+        revision: null,
+        operation_id: opId,
+        message: rlGate.reason,
+        next_action: next,
+      };
+    }
+  } else if (!client || client.revoked) {
+    // 内部执行仍需 client 存在且未撤销
+    return persistAndReturn(tx, req, null, null, "rejected", "client revoked or unknown", null);
+  }
+
+  // 3) 幂等：命中直接返回原结果（规划第 125/196 行）
   const existing = await repo.findByIdempotency(tx, req.client_id, req.idempotency_key);
   if (existing) {
     return {
@@ -86,20 +167,7 @@ async function runInTx(
     };
   }
 
-  // 3) 统一身份闸门：撤销 + Token + 限流（规划第 9/199 节）。内部可信执行（approve）跳过。
-  const client = await repo.getClient(tx, req.client_id);
-  if (!opts.trustedInternal) {
-    const gate = authenticateClient(client, req.client_id, opts.auth?.token);
-    if (!gate.ok) {
-      const next = gate.reason === "rate limit exceeded" ? "retry after rate window" : null;
-      return persistAndReturn(tx, req, null, null, "rejected", gate.reason, next);
-    }
-  } else if (!client || client.revoked) {
-    // 内部执行仍需 client 存在且未撤销
-    return persistAndReturn(tx, req, null, null, "rejected", "client revoked or unknown", null);
-  }
-
-  // 4) 定位已有资产（update/supersede/archive by id；upsert by business_key）
+  // 4) 定位已有资产（update/supersede/archive/propose by id；upsert by active business_key）
   let existingAsset = null as Awaited<ReturnType<typeof repo.lockAssetById>>;
   if (req.operation === "upsert" && req.business_key) {
     existingAsset = await repo.lockAssetByBusinessKey(
@@ -119,7 +187,44 @@ async function runInTx(
   }
   const isExisting = existingAsset !== null && req.operation !== "create";
 
-  // 5) 权限判级（第 4 节）
+  // 4b) 解析最终 payload（支持已有资产局部更新合并与 archive 空 payload）
+  const rawPayloadObj = (isPlainObject(req.payload) ? req.payload : {}) as Record<string, unknown>;
+  let payload: unknown;
+  try {
+    if (req.operation === "archive" && existingAsset) {
+      payload = existingAsset.payload;
+    } else if (
+      isExisting &&
+      existingAsset &&
+      (req.operation === "update" || req.operation === "upsert" || req.operation === "propose")
+    ) {
+      const basePayload = isPlainObject(existingAsset.payload) ? existingAsset.payload : {};
+      payload = parsePayload(req.asset_type, { ...basePayload, ...rawPayloadObj });
+    } else {
+      payload = parsePayload(req.asset_type, rawPayloadObj);
+    }
+  } catch (e) {
+    return persistAndReturn(
+      tx,
+      req,
+      existingAsset?.asset_id ?? null,
+      null,
+      "rejected",
+      "payload invalid: " + (e as Error).message,
+      null,
+    );
+  }
+
+  // 5) 敏感级与权限判级（第 4 节）
+  //    · 未传 sensitivity 时：已有资产沿用原敏感级（防默认 normal 静默降级），新建默认 normal。
+  //    · 权限判级取 max(原资产敏感级, 目标敏感级)，防止低权限 client 传 normal 越权改/删 core 或 sensitive 资产。
+  const targetSensitivity: Sensitivity =
+    req.sensitivity ?? (isExisting && existingAsset ? existingAsset.sensitivity : "normal");
+  const effectiveSensitivity: Sensitivity =
+    isExisting && existingAsset
+      ? maxSensitivity(existingAsset.sensitivity, targetSensitivity)
+      : targetSensitivity;
+
   const aiProposed = req.provenance.origin_type === "ai_proposed";
   const skillPublish =
     req.asset_type === "skill" && (payload as { lifecycle?: string }).lifecycle === "published";
@@ -127,7 +232,7 @@ async function runInTx(
   const decision = authorize(policy, {
     operation: req.operation,
     assetType: req.asset_type,
-    sensitivity: req.sensitivity,
+    sensitivity: effectiveSensitivity,
     isExisting,
     skillPublish,
     aiProposed,
@@ -140,15 +245,10 @@ async function runInTx(
   }
 
   // 5b) Skill 发布必须测试通过（规划第 168 行）。只认 test_passed===true，不以 lifecycle 代替。
-  //     lifecycle 可被 skill_test_submit 置为 'tested' 却携带失败结果，故不能作为通过凭据。
   if (skillPublish) {
-    const incomingPassed = (payload as { test_passed?: boolean }).test_passed === true;
-    const existingPassed =
-      existingAsset !== null &&
-      (existingAsset.payload as { test_passed?: boolean }).test_passed === true;
-    // 本次显式传 false 直接拒，不被已有状态放行
-    const explicitlyFailed = (payload as { test_passed?: boolean }).test_passed === false;
-    if (explicitlyFailed || (!incomingPassed && !existingPassed)) {
+    const explicitlyFailed = rawPayloadObj.test_passed === false;
+    const mergedPassed = (payload as { test_passed?: boolean }).test_passed === true;
+    if (explicitlyFailed || !mergedPassed) {
       return persistAndReturn(
         tx, req, existingAsset?.asset_id ?? null, null, "rejected",
         "skill publish requires test_passed=true", null,
@@ -156,8 +256,19 @@ async function runInTx(
     }
   }
 
+  // 5c) 非 active 资产不得再被修改（已 archived/superseded 的资产是终态）
+  if (isExisting && existingAsset && existingAsset.status !== "active") {
+    return persistAndReturn(
+      tx, req, existingAsset.asset_id, existingAsset.revision, "rejected",
+      `asset is ${existingAsset.status}, cannot modify`, null,
+    );
+  }
+
   // 5d) knowledge_link：校验目标节点存在且属于同一 twin（防跨 twin 建边、防外键异常变 failed）
-  if (req.asset_type === "knowledge" && req.operation === "update") {
+  if (
+    req.asset_type === "knowledge" &&
+    (req.operation === "update" || req.operation === "create" || req.operation === "upsert" || req.operation === "propose")
+  ) {
     const link = (payload as { link?: { to_asset?: string; relation?: string } }).link;
     if (link?.to_asset) {
       const target = await repo.getAssetTwin(tx, link.to_asset);
@@ -172,15 +283,7 @@ async function runInTx(
     }
   }
 
-  // 5c) 非 active 资产不得再被修改（已 archived/superseded 的资产是终态）
-  if (isExisting && existingAsset && existingAsset.status !== "active") {
-    return persistAndReturn(
-      tx, req, existingAsset.asset_id, existingAsset.revision, "rejected",
-      `asset is ${existingAsset.status}, cannot modify`, null,
-    );
-  }
-
-  // 6) 乐观锁：update/supersede/archive 校验版本（第 5 节，规划第 114-116 行）
+  // 6) 乐观锁：对已有资产校验 expected_revision（第 5 节，规划第 114-116 行）
   if (isExisting && existingAsset && req.expected_revision !== null) {
     if (existingAsset.revision !== req.expected_revision) {
       const opId = await repo.recordOperation(tx, {
@@ -216,6 +319,8 @@ async function runInTx(
     }
   }
 
+  const normalizedReq: WriteRequest = { ...req, payload, sensitivity: targetSensitivity };
+
   // 7) 需要人工审批 → pending_review（propose / ai_proposed / L3 / 未开 auto_commit）
   //    reviewApproved：审批已放行，跳过入队直接落库。
   if (decision.requiresReview && !opts.reviewApproved) {
@@ -230,7 +335,7 @@ async function runInTx(
       result_revision: existingAsset?.revision ?? null,
       message: `queued for review (${decision.level}): ${decision.reason}`,
       next_action: "await human approval",
-      request: req,
+      request: normalizedReq,
     });
     await repo.enqueueReview(tx, {
       operation_id: opId,
@@ -243,6 +348,16 @@ async function runInTx(
       payload,
       provenance: req.provenance,
     });
+    // Skill 候选提案入待审时发 SkillProposed 事件（规划第 8 节）
+    if (req.asset_type === "skill" && (req.operation === "propose" || !isExisting) && !skillPublish) {
+      await repo.enqueueEvent(tx, {
+        event_type: "SkillProposed",
+        twin_id: req.twin_id,
+        asset_id: existingAsset?.asset_id ?? null,
+        operation_id: opId,
+        payload: { operation: req.operation, reason: decision.reason },
+      });
+    }
     await repo.writeAudit(tx, auditOf(opId, req, existingAsset?.asset_id ?? null, "pending_review", decision.reason));
     return {
       status: "pending_review",
@@ -254,11 +369,12 @@ async function runInTx(
     };
   }
 
-  // 8) 自动提交 → 落库（第 5 节事务核心）
+  // 8) 正式提交 → 落库（第 5 节事务核心）
   // 事务开头就确定 opId，使 asset_revisions 能引用真实操作，不再是孤儿占位。
   const opId = crypto.randomUUID();
   let assetId: string;
   let revision: number;
+  let wasCreated = false;
   let supersededOldId: string | null = null; // supersede 时记旧资产 id，供补发下线事件
 
   if (req.operation === "archive") {
@@ -289,8 +405,8 @@ async function runInTx(
     const created = await repo.insertAsset(tx, {
       twin_id: req.twin_id,
       asset_type: req.asset_type,
-      business_key: a.business_key,
-      sensitivity: req.sensitivity,
+      business_key: req.business_key ?? a.business_key,
+      sensitivity: targetSensitivity,
       payload,
       provenance: req.provenance,
     });
@@ -298,35 +414,40 @@ async function runInTx(
     await repo.setSupersededBy(tx, a.asset_id, created.asset_id);
     assetId = created.asset_id;
     revision = created.revision;
+    wasCreated = true;
     supersededOldId = a.asset_id;
-  } else if (existingAsset && (req.operation === "update" || req.operation === "upsert")) {
-    // 更新已有：旧快照入 revisions，主表换 payload、版本+1
+  } else if (
+    existingAsset &&
+    (req.operation === "update" || req.operation === "upsert" || req.operation === "propose")
+  ) {
+    // 更新已有（含 upsert 命中 active 资产、以及针对已有资产的 propose 审批通过）：旧快照入 revisions，主表换 payload、版本+1
     const a = existingAsset;
     await repo.archiveRevision(tx, a, opId, req.client_id);
     const r = await repo.updateAsset(tx, a.asset_id, {
       payload,
       provenance: req.provenance,
-      sensitivity: req.sensitivity,
+      sensitivity: targetSensitivity,
       status: "active",
     });
     assetId = a.asset_id;
     revision = r.revision;
   } else {
-    // 创建新资产（create，或 upsert 未命中）
+    // 创建新资产（create、upsert 未命中、或新建类 propose 审批通过）
     const created = await repo.insertAsset(tx, {
       twin_id: req.twin_id,
       asset_type: req.asset_type,
       business_key: req.business_key,
-      sensitivity: req.sensitivity,
+      sensitivity: targetSensitivity,
       payload,
       provenance: req.provenance,
     });
     assetId = created.asset_id;
     revision = created.revision;
+    wasCreated = true;
   }
 
   // 8b) knowledge_link：把关系写入图表（规划 knowledge_link 的真实语义）
-  if (req.asset_type === "knowledge" && req.operation === "update") {
+  if (req.asset_type === "knowledge" && req.operation !== "archive") {
     const link = (payload as { link?: { to_asset?: string; relation?: string } }).link;
     if (link?.to_asset && link.relation) {
       await repo.insertEdge(tx, assetId, link.to_asset, link.relation);
@@ -346,11 +467,14 @@ async function runInTx(
     result_revision: revision,
     message: "committed",
     next_action: null,
-    request: req,
+    request: normalizedReq,
   });
 
-  // 9) 领域事件入 outbox（同事务，第 6 节）
-  const evt = eventTypeFor(req.asset_type, req.operation, { skillPublished: skillPublish });
+  // 9) 领域事件入 outbox（同事务，按实际落库动作推导 Created/Updated，第 6 节）
+  const evt = eventTypeFor(req.asset_type, req.operation, {
+    skillPublished: skillPublish,
+    isCreate: wasCreated,
+  });
   if (evt) {
     await repo.enqueueEvent(tx, {
       event_type: evt,
@@ -361,11 +485,10 @@ async function runInTx(
     });
   }
 
-  // 9b) supersede：旧资产已转 superseded，必须单独发事件让 reindex 把它从向量库下线，
-  //     否则被替代的旧事实会残留在语义检索结果中。
+  // 9b) supersede：旧资产已转 superseded，必须单独发事件让 reindex 把它从向量库下线
   if (supersededOldId) {
     await repo.enqueueEvent(tx, {
-      event_type: eventTypeFor(req.asset_type, "update") ?? "MemoryUpdated",
+      event_type: eventTypeFor(req.asset_type, "update", { isCreate: false }) ?? "MemoryUpdated",
       twin_id: req.twin_id,
       asset_id: supersededOldId,
       operation_id: opId,
@@ -373,7 +496,7 @@ async function runInTx(
     });
   }
 
-  await repo.writeAudit(tx, auditOf(opId, req, assetId, "committed", "auto commit"));
+  await repo.writeAudit(tx, auditOf(opId, req, assetId, "committed", "committed"));
 
   return {
     status: "committed",
@@ -387,7 +510,7 @@ async function runInTx(
 
 // ── 工具函数 ────────────────────────────────────────────
 
-// 在事务内记录一个终态操作并返回结果（用于 rejected 等需要留痕的分支）
+// 在事务内记录一个终态操作并返回结果（用于已通过身份校验后的业务 rejected 分支）
 async function persistAndReturn(
   tx: Tx,
   req: WriteRequest,

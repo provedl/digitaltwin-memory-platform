@@ -1,9 +1,9 @@
 // 读服务 — Read Tools 的业务入口。
-// 安全边界与写路径对等：统一身份闸门（撤销 + token + 限流）→ 再做 can_read 权限。
+// 安全边界与写路径对等：统一身份闸门（撤销 + token + 限流）→ 再做 can_read 权限（下推到 SQL / Qdrant 保证分页与 Top-K 准确）。
 // 语义检索：Qdrant 出 id → 回主库读内容（单一 SoT）。
 import { pool, type Tx } from "../db/pool.js";
 import * as repo from "../db/repository.js";
-import type { AssetType } from "../domain/contracts.js";
+import { AssetStatus, type AssetType } from "../domain/contracts.js";
 import { authenticateClient } from "./clientAuth.js";
 import type { AuthContext } from "./writeService.js";
 import { semanticSearch } from "./qdrantProjection.js";
@@ -47,7 +47,7 @@ export async function readAsset(clientId: string, assetId: string, auth: AuthCon
   }
 }
 
-// 列出某 twin 下资产（指定类型需 can_read；不指定则逐类过滤）
+// 列出某 twin 下资产（指定类型需 can_read；不指定则把可读类型列表下推到 SQL，防止分页被无权限记录吞掉）
 export async function listAssets(
   clientId: string,
   filter: {
@@ -59,6 +59,9 @@ export async function listAssets(
   },
   auth: AuthContext = {},
 ) {
+  if (filter.status !== undefined && !AssetStatus.safeParse(filter.status).success) {
+    return denied(`invalid status '${filter.status}', expected active|archived|superseded`);
+  }
   const c = await pool.connect();
   try {
     const g = await gate(c, clientId, auth);
@@ -69,24 +72,15 @@ export async function listAssets(
       }
       return await repo.listAssets(c, { ...filter, asset_type: filter.asset_type });
     }
-    const all = await repo.listAssets(c, filter);
-    const allowed: typeof all = [];
-    const permCache = new Map<string, boolean>();
-    for (const row of all) {
-      let ok = permCache.get(row.asset_type);
-      if (ok === undefined) {
-        ok = await canRead(c, clientId, row.asset_type);
-        permCache.set(row.asset_type, ok);
-      }
-      if (ok) allowed.push(row);
-    }
-    return allowed;
+    const readableTypes = await repo.getReadableAssetTypes(c, clientId);
+    if (readableTypes.length === 0) return [];
+    return await repo.listAssets(c, { ...filter, asset_types: readableTypes });
   } finally {
     c.release();
   }
 }
 
-// 语义检索：Qdrant 出候选 id → 回主库读内容 → 按读权限过滤
+// 语义检索：可读类型下推到 Qdrant filter → 出候选 id → 回主库核对 active 并读内容
 export async function search(
   clientId: string,
   twinId: string,
@@ -98,25 +92,33 @@ export async function search(
   try {
     const g = await gate(c, clientId, auth);
     if (g) return g;
-    if (opts.assetType && !(await canRead(c, clientId, opts.assetType))) {
-      return denied(`no read permission for ${opts.assetType}`);
+    let allowedTypes: AssetType[];
+    if (opts.assetType) {
+      if (!(await canRead(c, clientId, opts.assetType))) {
+        return denied(`no read permission for ${opts.assetType}`);
+      }
+      allowedTypes = [opts.assetType];
+    } else {
+      allowedTypes = await repo.getReadableAssetTypes(c, clientId);
+      if (allowedTypes.length === 0) return [];
     }
+
     const hits = await semanticSearch(twinId, query, {
-      ...(opts.assetType ? { assetType: opts.assetType } : {}),
+      ...(opts.assetType ? { assetType: opts.assetType } : { assetTypes: allowedTypes }),
       ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
     });
+    const allowedSet = new Set<string>(allowedTypes);
     const out: Array<{ asset_id: string; score: number; payload: unknown; asset_type: string }> = [];
-    const permCache = new Map<string, boolean>();
     for (const hit of hits) {
       const row = await repo.readAssetById(c, hit.asset_id);
       if (!row || row.status !== "active") continue; // 回主库核对，死资产不返回
-      let ok = permCache.get(row.asset_type);
-      if (ok === undefined) {
-        ok = await canRead(c, clientId, row.asset_type);
-        permCache.set(row.asset_type, ok);
-      }
-      if (!ok) continue;
-      out.push({ asset_id: hit.asset_id, score: hit.score, payload: row.payload, asset_type: row.asset_type });
+      if (!allowedSet.has(row.asset_type)) continue;
+      out.push({
+        asset_id: hit.asset_id,
+        score: hit.score,
+        payload: row.payload,
+        asset_type: row.asset_type,
+      });
     }
     return out;
   } finally {

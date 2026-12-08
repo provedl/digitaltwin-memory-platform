@@ -66,7 +66,8 @@ export async function lockAssetByBusinessKey(
     `SELECT asset_id, twin_id, asset_type, business_key, revision, status,
             superseded_by, sensitivity, payload, provenance
        FROM assets
-      WHERE twin_id=$1 AND asset_type=$2 AND business_key=$3 FOR UPDATE`,
+      WHERE twin_id=$1 AND asset_type=$2 AND business_key=$3 AND status='active'
+      FOR UPDATE`,
     [twinId, assetType, businessKey],
   );
   return rows[0] ?? null;
@@ -268,12 +269,13 @@ export async function lockPendingReview(
   return rows[0] ?? null;
 }
 
-// 列出待审记录（默认只列未决），支持按 twin / asset_type / level 过滤 + 分页
+// 列出待审记录（默认只列未决），支持按 twin / asset_type(s) / level 过滤 + 分页
 export async function listPendingReviews(
   tx: Tx,
   filter: {
     twin_id?: string | undefined;
     asset_type?: AssetType | undefined;
+    asset_types?: AssetType[] | undefined;
     level?: string | undefined;
     include_resolved?: boolean | undefined;
     limit?: number | undefined;
@@ -293,6 +295,7 @@ export async function listPendingReviews(
     resolution: string | null;
   }>
 > {
+  if (filter.asset_types && filter.asset_types.length === 0) return [];
   const conds: string[] = [];
   const params: unknown[] = [];
   if (!filter.include_resolved) conds.push("resolved_at IS NULL");
@@ -303,6 +306,9 @@ export async function listPendingReviews(
   if (filter.asset_type) {
     params.push(filter.asset_type);
     conds.push(`asset_type=$${params.length}`);
+  } else if (filter.asset_types) {
+    params.push(filter.asset_types);
+    conds.push(`asset_type = ANY($${params.length}::asset_type[])`);
   }
   if (filter.level) {
     params.push(filter.level);
@@ -368,17 +374,25 @@ export async function resolveReview(
   );
 }
 
-// 更新原挂起操作的终态（审批后把 pending_review 的 write_operations 行推进到最终状态）
+// 更新原挂起操作的终态（审批后把 pending_review 的 write_operations 行推进到最终状态，并回填落库产生的 asset_id / revision）
 export async function updateOperationStatus(
   tx: Tx,
   operationId: string,
   status: WriteStatus,
   message: string,
   nextAction: string | null,
+  assetId: string | null = null,
+  resultRevision: number | null = null,
 ): Promise<void> {
   await tx.query(
-    `UPDATE write_operations SET status=$2, message=$3, next_action=$4 WHERE operation_id=$1`,
-    [operationId, status, message, nextAction],
+    `UPDATE write_operations
+        SET status=$2,
+            message=$3,
+            next_action=$4,
+            asset_id=COALESCE($5, asset_id),
+            result_revision=COALESCE($6, result_revision)
+      WHERE operation_id=$1`,
+    [operationId, status, message, nextAction, assetId, resultRevision],
   );
 }
 
@@ -436,16 +450,21 @@ export async function listAssets(
   filter: {
     twin_id: string;
     asset_type?: AssetType | undefined;
+    asset_types?: AssetType[] | undefined;
     status?: string | undefined;
     limit?: number | undefined;
     offset?: number | undefined;
   },
 ): Promise<AssetReadRow[]> {
+  if (filter.asset_types && filter.asset_types.length === 0) return [];
   const params: unknown[] = [filter.twin_id];
   const conds = ["twin_id=$1"];
   if (filter.asset_type) {
     params.push(filter.asset_type);
     conds.push(`asset_type=$${params.length}`);
+  } else if (filter.asset_types) {
+    params.push(filter.asset_types);
+    conds.push(`asset_type = ANY($${params.length}::asset_type[])`);
   }
   params.push(filter.status ?? "active");
   conds.push(`status=$${params.length}::asset_status`);
@@ -569,6 +588,17 @@ export async function getPolicy(
     [clientId, assetType],
   );
   return rows[0] ?? undefined;
+}
+
+export async function getReadableAssetTypes(
+  tx: Tx,
+  clientId: string,
+): Promise<AssetType[]> {
+  const { rows } = await tx.query<{ asset_type: AssetType }>(
+    `SELECT asset_type FROM client_policies WHERE client_id=$1 AND can_read=true`,
+    [clientId],
+  );
+  return rows.map((r) => r.asset_type);
 }
 
 export async function getClient(

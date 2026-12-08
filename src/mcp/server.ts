@@ -1,14 +1,21 @@
 // MCP Server (stdio) — 第 0 节 MCP 层。
-// 职责：注册读/写 Tools、校验 client 身份、把 Tool 调用翻译成 WriteRequest 交给 Application Layer。
+// 职责：注册读/写 Tools、透传 client 身份、把 Tool 调用翻译成 WriteRequest 交给 Application Layer。
 // 严禁在此写 SQL 或直连 DB。
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { WRITE_TOOLS, toolInputShape } from "./writeTools.js";
+import { WRITE_TOOLS, buildToolInputShape } from "./writeTools.js";
 import { handleWrite } from "../app/writeService.js";
-import { AssetType, type WriteRequest } from "../domain/contracts.js";
+import {
+  AssetStatus,
+  AssetType,
+  type OriginType,
+  type Sensitivity,
+  type WriteOperation,
+  type WriteRequest,
+} from "../domain/contracts.js";
 import * as read from "../app/readService.js";
-import { getHistory, diff } from "../app/historyService.js";
+import { getHistory, diff, rollback } from "../app/historyService.js";
 import { listReviews, getReview } from "../app/reviewService.js";
 
 // client 身份：stdio 场景下由启动环境注入（第 10 节决策4）。
@@ -16,7 +23,7 @@ import { listReviews, getReview } from "../app/reviewService.js";
 const CLIENT_ID = process.env.MCP_CLIENT_ID ?? "";
 const CLIENT_TOKEN = process.env.MCP_CLIENT_TOKEN ?? "";
 if (!CLIENT_ID) {
-  process.stderr.write("[mcp] MCP_CLIENT_ID 未设置，所有写入将被 Application 层拒绝\n");
+  process.stderr.write("[mcp] MCP_CLIENT_ID 未设置，所有读写将被 Application 层拒绝\n");
 }
 
 const server = new McpServer({
@@ -31,10 +38,11 @@ type ToolArgs = {
   payload: Record<string, unknown>;
   idempotency_key: string;
   business_key: string | null;
-  sensitivity: "normal" | "core" | "sensitive";
+  sensitivity?: Sensitivity | undefined;
+  mode?: WriteOperation | undefined;
   provenance: {
     provider: string;
-    origin_type: "user_stated" | "user_executed" | "ai_proposed" | "observed";
+    origin_type: OriginType;
     conversation_ref: string | null;
     evidence_refs: string[];
   };
@@ -45,17 +53,18 @@ for (const tool of WRITE_TOOLS) {
     tool.name,
     {
       description: tool.description,
-      inputSchema: toolInputShape,
+      inputSchema: buildToolInputShape(tool),
     },
-    async (args: ToolArgs) => {
+    async (rawArgs: Record<string, unknown>) => {
+      const args = rawArgs as unknown as ToolArgs;
       // 翻译 Tool 调用 → 统一 WriteRequest
       const req: WriteRequest = {
         twin_id: args.twin_id,
         client_id: CLIENT_ID,
         asset_type: tool.assetType,
         asset_id: args.asset_id,
-        operation: tool.forceOperation ?? tool.operation,
-        payload: { ...args.payload, ...(tool.forcePayload ?? {}) },
+        operation: tool.forceOperation ?? args.mode ?? tool.operation,
+        payload: { ...(args.payload ?? {}), ...(tool.forcePayload ?? {}) },
         expected_revision: args.expected_revision,
         idempotency_key: args.idempotency_key,
         provenance: {
@@ -68,7 +77,7 @@ for (const tool of WRITE_TOOLS) {
         },
         requested_at: new Date().toISOString(),
         business_key: args.business_key,
-        sensitivity: args.sensitivity,
+        ...(args.sensitivity !== undefined ? { sensitivity: args.sensitivity } : {}),
       };
 
       const result = await handleWrite(req, { token: CLIENT_TOKEN });
@@ -81,15 +90,25 @@ for (const tool of WRITE_TOOLS) {
   );
 }
 
-// ── Read Tools（让 MCP 成为双向接口，规划第 203 行）────────
-// 结果统一包装：被权限拒绝（denied）标为 isError，供调用方区分。
+// ── Read & History Tools（让 MCP 成为完整双向接口，规划第 6/203 行）────────
+// 结果统一包装：被权限拒绝（denied）或业务报错（error / rejected / failed）标为 isError。
 function wrap(result: unknown) {
-  const isDenied =
-    typeof result === "object" && result !== null && "denied" in (result as object);
+  let isErr = false;
+  if (typeof result === "object" && result !== null) {
+    if ("denied" in result || "error" in result) {
+      isErr = true;
+    } else if ("status" in result) {
+      const st = (result as { status?: unknown }).status;
+      isErr = st === "failed" || st === "rejected";
+    }
+  }
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],
-    structuredContent: result as Record<string, unknown>,
-    isError: isDenied,
+    structuredContent:
+      typeof result === "object" && result !== null && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : { items: result },
+    isError: isErr,
   };
 }
 
@@ -107,7 +126,7 @@ server.registerTool(
     inputSchema: {
       twin_id: z.string().uuid(),
       asset_type: AssetType.optional(),
-      status: z.string().optional(),
+      status: AssetStatus.optional(),
       limit: z.number().int().positive().max(200).optional(),
       offset: z.number().int().nonnegative().optional(),
     },
@@ -115,7 +134,7 @@ server.registerTool(
   async (a: {
     twin_id: string;
     asset_type?: AssetType | undefined;
-    status?: string | undefined;
+    status?: AssetStatus | undefined;
     limit?: number | undefined;
     offset?: number | undefined;
   }) => wrap(await read.listAssets(CLIENT_ID, a, { token: CLIENT_TOKEN })),
@@ -140,7 +159,9 @@ server.registerTool(
   }) =>
     wrap(
       await read.search(
-        CLIENT_ID, a.twin_id, a.query,
+        CLIENT_ID,
+        a.twin_id,
+        a.query,
         {
           ...(a.asset_type ? { assetType: a.asset_type } : {}),
           ...(a.limit !== undefined ? { limit: a.limit } : {}),
@@ -172,9 +193,22 @@ server.registerTool(
 );
 
 server.registerTool(
+  "asset_rollback",
+  {
+    description: "将资产回滚到指定历史版本（产生递增的新 revision，规划第 6 节）",
+    inputSchema: {
+      asset_id: z.string().uuid(),
+      target_revision: z.number().int().positive(),
+    },
+  },
+  async (a: { asset_id: string; target_revision: number }) =>
+    wrap(await rollback(a.asset_id, a.target_revision, CLIENT_ID, { token: CLIENT_TOKEN })),
+);
+
+server.registerTool(
   "review_list",
   {
-    description: "列出待审队列（默认未决）",
+    description: "列出当前 client 有读权限的待审队列（默认未决）",
     inputSchema: {
       twin_id: z.string().uuid().optional(),
       asset_type: AssetType.optional(),
@@ -202,5 +236,5 @@ server.registerTool(
 const transport = new StdioServerTransport();
 await server.connect(transport);
 process.stderr.write(
-  `[mcp] digitaltwin-memory server up, ${WRITE_TOOLS.length} write tools + 7 read tools registered\n`,
+  `[mcp] digitaltwin-memory server up, ${WRITE_TOOLS.length} write tools + 8 read/history tools registered\n`,
 );

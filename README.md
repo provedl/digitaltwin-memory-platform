@@ -31,26 +31,25 @@ docker run -d --name dt-qdrant -p 6333:6333 qdrant/qdrant
 
 npm run db:migrate              # 建表
 npm run mcp                     # 启动 MCP Server (stdio)
-node --import tsx/esm src/app/outboxRelay.ts   # 另起 relay 投递事件 + reindex
+npm run relay                   # 另起 relay 投递事件 + reindex
+npm run db:reindex              # 切换 embedding 模型/维度后从主库整库重建向量索引
 ```
 
 ## 测试
 
 ```bash
-# 需要一个已迁移的 Postgres（Qdrant 非必需，reindex 由 relay 异步做）
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/digitaltwin \
-  node --import tsx/esm --test test/acceptance.test.ts
+# 需要一个已迁移的 Postgres（Qdrant 可选，语义检索用例需要）
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/digitaltwin npm test
 ```
 
-[test/acceptance.test.ts](test/acceptance.test.ts) 覆盖规划第 10 节全部 12 条验收场景 + 防污染/propose 两条附加断言，共 11 个测试。
+[test/](test/) 包含 6 个测试文件共 **47 个集成测试**，覆盖规划第 10 节全部 12 条验收场景及权限边界、幂等、局部更新、审批闭环、版本回滚与异常回归。
 
-## 写 Tools（17 个）
+## Tools 清单（17 写 + 8 读/历史）
 
-| 资产 | Tools |
+| 分类 | Tools |
 |---|---|
-| Memory | `memory_create` `memory_update` `memory_supersede` `memory_archive` |
-| Knowledge | `knowledge_create` `knowledge_update` `knowledge_link` `knowledge_archive` |
-| Experience | `experience_create` `experience_update` `experience_reflect` `experience_feedback` |
-| Skill | `skill_create` `skill_update` `skill_test_submit` `skill_feedback` `skill_publish` |
-
-读 Tools 保留，本期未改动。
+| Memory (写) | `memory_create` `memory_update` `memory_supersede` `memory_archive` |
+| Knowledge (写) | `knowledge_create` `knowledge_update` `knowledge_link` `knowledge_archive` |
+| Experience (写) | `experience_create` `experience_update` `experience_reflect` `experience_feedback` |
+| Skill (写) | `skill_create` `skill_update` `skill_test_submit` `skill_feedback` `skill_publish` |
+| 读 / 历史 / 待审 | `asset_read` `asset_list` `asset_search` `asset_history` `asset_diff` `asset_rollback` `review_list` `review_detail` |

@@ -7,9 +7,11 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "db:migrate": "node --import tsx/esm scripts/migrate.ts",
-    "mcp": "node --import tsx/esm src/mcp/server.ts",
-    "test": "node --import tsx/esm --test test/**/*.test.ts"
+    "db:migrate": "node --env-file-if-exists=.env --import tsx/esm scripts/migrate.ts",
+    "db:reindex": "node --env-file-if-exists=.env --import tsx/esm scripts/reindex.ts",
+    "mcp": "node --env-file-if-exists=.env --import tsx/esm src/mcp/server.ts",
+    "relay": "node --env-file-if-exists=.env --import tsx/esm src/app/outboxRelay.ts",
+    "test": "node --env-file-if-exists=.env --import tsx/esm --test \"test/*.test.ts\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.20.0",

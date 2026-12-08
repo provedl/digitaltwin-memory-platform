@@ -94,17 +94,39 @@ export async function diff(
 
 // ── 回滚 ───────────────────────────────────────────────
 // 把资产内容回滚到 targetRevision：取该版本的 payload，作为一次正式 update 提交。
-// 由 clientId 发起（走该 client 的权限判级，core/敏感资产可能进 pending_review）。
+// 由 clientId 发起（透传 auth.token，走该 client 的身份与权限判级，core/敏感资产进 pending_review）。
 export async function rollback(
   assetId: string,
   targetRevision: number,
   clientId: string,
-  provider = clientId,
+  authOrProvider: (AuthContext & { provider?: string }) | string = {},
+  maybeAuth: AuthContext = {},
 ): Promise<WriteResult | { error: string }> {
+  const auth: AuthContext =
+    typeof authOrProvider === "string" ? maybeAuth : authOrProvider;
+  const provider =
+    typeof authOrProvider === "string"
+      ? authOrProvider
+      : (authOrProvider.provider ?? clientId);
+
   const c = await pool.connect();
   let current: Awaited<ReturnType<typeof repo.getAssetCurrent>>;
   let targetPayload: unknown;
   try {
+    // 预检身份（countRateLimit:false，避免与后续 handleWrite 重复扣减限流额度；防止无凭证探针枚举资产）
+    const client = await repo.getClient(c, clientId);
+    const gate = authenticateClient(client, clientId, auth.token, { countRateLimit: false });
+    if (!gate.ok) {
+      return {
+        status: "rejected",
+        asset_id: null,
+        revision: null,
+        operation_id: crypto.randomUUID(),
+        message: gate.reason,
+        next_action: null,
+      };
+    }
+
     current = await repo.getAssetCurrent(c, assetId);
     if (!current) return { error: "asset not found" };
     targetPayload = await repo.getRevisionPayload(c, assetId, targetRevision);
@@ -139,5 +161,5 @@ export async function rollback(
     sensitivity: current.sensitivity,
   };
 
-  return handleWrite(req);
+  return handleWrite(req, auth);
 }
