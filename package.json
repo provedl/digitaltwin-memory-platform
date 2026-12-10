@@ -13,7 +13,8 @@
     "relay": "node --env-file-if-exists=.env --import tsx/esm src/app/outboxRelay.ts",
     "test": "node --env-file-if-exists=.env --import tsx/esm --test \"test/*.test.ts\"",
     "mcp:http": "node --env-file-if-exists=.env --import tsx/esm src/mcp/server-http.ts",
-    "web": "node --env-file-if-exists=.env --import tsx/esm src/web/server.ts"
+    "web": "node --env-file-if-exists=.env --import tsx/esm src/web/server.ts",
+    "web:setup": "node --env-file-if-exists=.env --import tsx/esm scripts/setup-web-client.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.20.0",

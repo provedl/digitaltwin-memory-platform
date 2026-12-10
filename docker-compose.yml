@@ -116,8 +116,9 @@ services:
       EMBED_DIM: ${EMBED_DIM:-1024}
       OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
       OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-bge-m3}
-      WEB_CLIENT_ID: ${MCP_CLIENT_ID:-claude}
-      WEB_CLIENT_TOKEN: ${MCP_CLIENT_TOKEN:-}
+      # Web UI 使用专用只读 client：先执行 `npm run web:setup`（或在容器内跑 scripts/setup-web-client.ts）生成 token 写入 .env
+      WEB_CLIENT_ID: ${WEB_CLIENT_ID:-web-ui}
+      WEB_CLIENT_TOKEN: ${WEB_CLIENT_TOKEN:-}
       WEB_PORT: 8080
     command: ["node", "--import", "tsx/esm", "src/web/server.ts"]
     ports:

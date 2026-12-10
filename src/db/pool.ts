@@ -8,6 +8,14 @@ export const pool = new Pool({
     process.env.DATABASE_URL ??
     "postgres://postgres:postgres@localhost:5432/digitaltwin",
   max: Number(process.env.PG_POOL_MAX ?? 10),
+  // 默认 0 = 无限等待：DB 不可达时请求会一直挂起（前端表现为永远"连接中"）
+  connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS ?? 5000),
+});
+
+// 空闲连接被服务端断开（PG 重启 / 网络抖动）时 Pool 会 emit 'error'；
+// 不监听会导致整个进程崩溃（Web/Relay 常驻进程因此"掉线"）。记录后由 Pool 自动丢弃坏连接。
+pool.on("error", (err) => {
+  process.stderr.write(`[pg] idle client error: ${err.message}\n`);
 });
 
 export type Tx = pg.PoolClient;
