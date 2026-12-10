@@ -1,27 +1,90 @@
-// Qdrant 投影 — 第 6/10 节决策3。向量库是派生只读索引，可从主库整库重建。
+﻿// Qdrant 投影 — 第 6/10 节决策3。向量库是派生只读索引，可从主库整库重建。
 // reindex：从主库取资产 payload → 算 embedding → upsert 到 Qdrant。
-import { QdrantClient } from "@qdrant/js-client-rest";
+// 直接使用 node:http 访问 Qdrant REST API，避免 npm undici 污染 Node 24 全局 fetch dispatcher。
+import { request as httpRequest } from "node:http";
 import { pool } from "../db/pool.js";
 
 const COLLECTION = process.env.QDRANT_COLLECTION ?? "digitaltwin_assets";
-const VECTOR_SIZE = Number(process.env.EMBED_DIM ?? 1536);
-
-const qdrant = new QdrantClient({
-  url: process.env.QDRANT_URL ?? "http://localhost:6333",
-  checkCompatibility: false, // 跳过 client/server 次版本号强校验，避免无害告警
-});
+const VECTOR_SIZE = Number(process.env.EMBED_DIM ?? 1024);
+const QDRANT_URL = process.env.QDRANT_URL ?? "http://localhost:6333";
+const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://localhost:11434";
+const OLLAMA_EMBED_MODEL = process.env.OLLAMA_EMBED_MODEL ?? "bge-m3";
 
 let collectionVerified = false;
 
-// 占位 embedding：真实环境替换为 embedding 模型调用。
-// 保持确定性便于测试；向量库非 SoT，算法可随时替换后整库 reindex。
-function embed(text: string): number[] {
-  const v = new Array<number>(VECTOR_SIZE).fill(0);
-  for (let i = 0; i < text.length; i++) {
-    const idx = i % VECTOR_SIZE;
-    v[idx] = (v[idx] ?? 0) + text.charCodeAt(i) / 255;
-  }
-  return v;
+// node:http JSON request helper（避免使用任何 npm undici）
+function httpJson(method: string, baseUrl: string, path: string, body?: unknown): Promise<{ status: number; data: unknown }> {
+  const bodyStr = body !== undefined ? JSON.stringify(body) : undefined;
+  const url = new URL(path, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: Number(url.port) || 6333,
+        path: url.pathname + url.search,
+        method,
+        headers: {
+          Accept: "application/json",
+          ...(bodyStr ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(bodyStr) } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          try {
+            const text = Buffer.concat(chunks).toString();
+            const data = text ? JSON.parse(text) : null;
+            resolve({ status: res.statusCode ?? 0, data });
+          } catch (e) {
+            reject(e);
+          }
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
+// 调用本地 Ollama 生成 embedding（bge-m3，1024 维）。
+function embed(text: string): Promise<number[]> {
+  const body = JSON.stringify({ model: OLLAMA_EMBED_MODEL, input: text });
+  const url = new URL("/api/embed", OLLAMA_URL);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: Number(url.port) || 11434,
+        path: url.pathname,
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString()) as { embeddings?: number[][] };
+            const vec = data.embeddings?.[0];
+            if (!vec) return reject(new Error("Ollama returned empty embeddings"));
+            resolve(vec);
+          } catch (e) {
+            reject(e);
+          }
+        });
+        res.on("error", reject);
+        if (res.statusCode && res.statusCode >= 400) {
+          reject(new Error("Ollama embed failed: " + String(res.statusCode)));
+        }
+      },
+    );
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
 }
 
 function textOf(assetType: string, payload: Record<string, unknown>): string {
@@ -29,13 +92,13 @@ function textOf(assetType: string, payload: Record<string, unknown>): string {
     case "memory":
       return String(payload.content ?? "");
     case "knowledge":
-      return `${payload.title ?? ""}\n${payload.body ?? ""}`;
+      return (payload.title ?? "") + "\n" + (payload.body ?? "");
     case "experience":
       return [payload.summary, payload.detail, payload.reflection, payload.feedback]
         .filter(Boolean)
         .join("\n");
     case "skill":
-      return `${payload.name ?? ""}\n${payload.spec ?? ""}`;
+      return (payload.name ?? "") + "\n" + (payload.spec ?? "");
     default:
       return JSON.stringify(payload);
   }
@@ -44,33 +107,42 @@ function textOf(assetType: string, payload: Record<string, unknown>): string {
 export async function ensureCollection(opts: { recreate?: boolean } = {}): Promise<void> {
   if (collectionVerified && !opts.recreate) return;
 
-  const exists = await qdrant.collectionExists(COLLECTION);
-  if (exists.exists && opts.recreate) {
-    await qdrant.deleteCollection(COLLECTION);
-    await qdrant.createCollection(COLLECTION, {
+  // 检查 collection 是否存在
+  const existsRes = await httpJson("GET", QDRANT_URL, "/collections/" + COLLECTION);
+
+  if (existsRes.status === 200 && opts.recreate) {
+    // 删除并重建
+    await httpJson("DELETE", QDRANT_URL, "/collections/" + COLLECTION);
+    await httpJson("PUT", QDRANT_URL, "/collections/" + COLLECTION, {
       vectors: { size: VECTOR_SIZE, distance: "Cosine" },
     });
     collectionVerified = true;
     return;
   }
 
-  if (!exists.exists) {
-    await qdrant.createCollection(COLLECTION, {
+  if (existsRes.status === 404) {
+    // 创建
+    await httpJson("PUT", QDRANT_URL, "/collections/" + COLLECTION, {
       vectors: { size: VECTOR_SIZE, distance: "Cosine" },
     });
     collectionVerified = true;
     return;
   }
 
-  // 校验已有 collection 的向量维度，避免切换 EMBED_DIM 后静默写入报错
-  const info = await qdrant.getCollection(COLLECTION);
-  const existingSize = (info.config?.params?.vectors as { size?: number } | undefined)?.size;
-  if (typeof existingSize === "number" && existingSize !== VECTOR_SIZE) {
-    throw new Error(
-      `Qdrant collection '${COLLECTION}' dimension mismatch: existing=${existingSize}, EMBED_DIM=${VECTOR_SIZE}. Run 'npm run db:reindex' to rebuild.`,
-    );
+  if (existsRes.status === 200) {
+    // 校验维度
+    const info = existsRes.data as { result?: { config?: { params?: { vectors?: { size?: number } } } } };
+    const existingSize = info.result?.config?.params?.vectors?.size;
+    if (typeof existingSize === "number" && existingSize !== VECTOR_SIZE) {
+      throw new Error(
+        "Qdrant collection '" + COLLECTION + "' dimension mismatch: existing=" + existingSize + ", EMBED_DIM=" + VECTOR_SIZE + ". Run 'npm run db:reindex' to rebuild.",
+      );
+    }
+    collectionVerified = true;
+    return;
   }
-  collectionVerified = true;
+
+  throw new Error("ensureCollection failed with status " + existsRes.status);
 }
 
 export async function reindexAsset(twinId: string, assetId: string): Promise<void> {
@@ -79,7 +151,7 @@ export async function reindexAsset(twinId: string, assetId: string): Promise<voi
     asset_type: string;
     status: string;
     payload: Record<string, unknown>;
-  }>(`SELECT asset_id, asset_type, status, payload FROM assets WHERE asset_id=$1`, [assetId]);
+  }>("SELECT asset_id, asset_type, status, payload FROM assets WHERE asset_id=$1", [assetId]);
   const row = rows[0];
   if (!row) return;
 
@@ -87,16 +159,16 @@ export async function reindexAsset(twinId: string, assetId: string): Promise<voi
 
   // 归档/替代的资产从向量索引移除，避免语义检索命中死资产
   if (row.status !== "active") {
-    await qdrant.delete(COLLECTION, { points: [assetId] });
+    await httpJson("DELETE", QDRANT_URL, "/collections/" + COLLECTION + "/points/" + assetId);
     return;
   }
 
   const text = textOf(row.asset_type, row.payload);
-  await qdrant.upsert(COLLECTION, {
+  await httpJson("PUT", QDRANT_URL, "/collections/" + COLLECTION + "/points", {
     points: [
       {
         id: assetId,
-        vector: embed(text),
+        vector: await embed(text),
         payload: { twin_id: twinId, asset_type: row.asset_type },
       },
     ],
@@ -115,21 +187,19 @@ export async function rebuildAllIndex(batchSize = 100): Promise<{ indexed: numbe
       asset_type: string;
       payload: Record<string, unknown>;
     }>(
-      `SELECT asset_id, twin_id, asset_type, payload
-         FROM assets
-        WHERE status='active'
-        ORDER BY created_at ASC, asset_id ASC
-        LIMIT $1 OFFSET $2`,
+      "SELECT asset_id, twin_id, asset_type, payload FROM assets WHERE status='active' ORDER BY created_at ASC, asset_id ASC LIMIT $1 OFFSET $2",
       [batchSize, offset],
     );
     if (rows.length === 0) break;
 
-    const points = rows.map((row) => ({
-      id: row.asset_id,
-      vector: embed(textOf(row.asset_type, row.payload)),
-      payload: { twin_id: row.twin_id, asset_type: row.asset_type },
-    }));
-    await qdrant.upsert(COLLECTION, { points });
+    const points = await Promise.all(
+      rows.map(async (row) => ({
+        id: row.asset_id,
+        vector: await embed(textOf(row.asset_type, row.payload)),
+        payload: { twin_id: row.twin_id, asset_type: row.asset_type },
+      })),
+    );
+    await httpJson("PUT", QDRANT_URL, "/collections/" + COLLECTION + "/points", { points });
 
     indexed += rows.length;
     offset += rows.length;
@@ -146,6 +216,7 @@ export async function semanticSearch(
 ): Promise<Array<{ asset_id: string; score: number }>> {
   if (opts.assetTypes && opts.assetTypes.length === 0) return [];
   await ensureCollection();
+
   const must: Array<Record<string, unknown>> = [
     { key: "twin_id", match: { value: twinId } },
   ];
@@ -154,11 +225,15 @@ export async function semanticSearch(
   } else if (opts.assetTypes) {
     must.push({ key: "asset_type", match: { any: opts.assetTypes } });
   }
-  const res = await qdrant.search(COLLECTION, {
-    vector: embed(query),
+
+  const queryVec = await embed(query);
+  const res = await httpJson("POST", QDRANT_URL, "/collections/" + COLLECTION + "/points/search", {
+    vector: queryVec,
     filter: { must },
     limit: Math.min(opts.limit ?? 10, 100),
     with_payload: false,
   });
-  return res.map((p) => ({ asset_id: String(p.id), score: p.score }));
+
+  const result = res.data as { result?: Array<{ id: string; score: number }> };
+  return (result.result ?? []).map((p) => ({ asset_id: String(p.id), score: p.score }));
 }

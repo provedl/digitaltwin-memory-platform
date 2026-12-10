@@ -1,0 +1,135 @@
+# DigitalTwin Memory Platform — 一键部署
+# 用法:
+#   docker-compose up -d
+#   docker-compose logs -f
+#   docker-compose down
+#   docker-compose down -v        # 删除数据卷（危险）
+#
+# Ollama 在宿主机，容器通过 host.docker.internal 访问
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: dt-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-digitaltwin}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-dump.sql:/docker-entrypoint-initdb.d/01-dump.sql:ro
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant
+    container_name: dt-qdrant
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    # Qdrant container has no wget/curl; use start_period approach via relay depends_on
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'cat < /dev/null > /dev/tcp/localhost/6333' 2>/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  migrate:
+    build: .
+    image: digitaltwin-app
+    container_name: dt-migrate
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-digitaltwin}
+    command: ["node", "--import", "tsx/esm", "scripts/migrate.ts"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  relay:
+    build: .
+    image: digitaltwin-app
+    container_name: dt-relay
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-digitaltwin}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-digitaltwin_assets}
+      EMBED_DIM: ${EMBED_DIM:-1024}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-bge-m3}
+    command: ["node", "--import", "tsx/esm", "src/app/outboxRelay.ts"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  mcp-http:
+    build: .
+    image: digitaltwin-app
+    container_name: dt-mcp-http
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-digitaltwin}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-digitaltwin_assets}
+      EMBED_DIM: ${EMBED_DIM:-1024}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-bge-m3}
+      MCP_CLIENT_ID: ${MCP_CLIENT_ID:-claude}
+      MCP_CLIENT_TOKEN: ${MCP_CLIENT_TOKEN:-}
+      MCP_PORT: 3001
+    command: ["node", "--import", "tsx/esm", "src/mcp/server-http.ts"]
+    ports:
+      - "${MCP_PORT:-3001}:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  web:
+    build: .
+    image: digitaltwin-app
+    container_name: dt-web
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-digitaltwin}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-digitaltwin_assets}
+      EMBED_DIM: ${EMBED_DIM:-1024}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-bge-m3}
+      WEB_CLIENT_ID: ${MCP_CLIENT_ID:-claude}
+      WEB_CLIENT_TOKEN: ${MCP_CLIENT_TOKEN:-}
+      WEB_PORT: 8080
+    command: ["node", "--import", "tsx/esm", "src/web/server.ts"]
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  postgres_data:
+  qdrant_data:
